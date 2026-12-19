@@ -180,7 +180,7 @@ public sealed class UsageScraperService : IDisposable
             }
 
             // Даємо SPA-додатку Gemini час відмалювати інтерфейс і (за потреби) відкриваємо меню "Ліміти використання"
-            bool clickedSettingsThisRun = false;
+            int settingsClickAttempts = 0;
             bool clickedUsageThisRun = false;
 
             for (int step = 0; step < 14; step++)
@@ -188,7 +188,7 @@ public sealed class UsageScraperService : IDisposable
                 await Task.Delay(550);
 
                 string jsonResult = await core.ExecuteScriptAsync(BuildProbeAndExtractScript(
-                    allowClickSettings: !clickedSettingsThisRun,
+                    allowClickSettings: settingsClickAttempts < 3,
                     allowClickUsage: !clickedUsageThisRun));
 
                 using var outerDoc = JsonDocument.Parse(jsonResult);
@@ -231,7 +231,7 @@ public sealed class UsageScraperService : IDisposable
                     string? action = actionProp.GetString();
                     if (action == "clicked_settings")
                     {
-                        clickedSettingsThisRun = true;
+                        settingsClickAttempts++;
                     }
                     else if (action == "clicked_usage")
                     {
@@ -520,16 +520,23 @@ public sealed class UsageScraperService : IDisposable
 
             // Якщо шкали ще не відкриті на екрані — шукаємо пункт меню "Ліміти використання" / "Використання"
             if (allowClickUsage) {
-                const menuTargets = Array.from(document.querySelectorAll('a, button, [role="menuitem"], [role="listitem"], mat-list-item, div[tabindex]'))
-                    .filter(isVisible);
+                // Пріоритет 1: прямий data-test-id пункту "Ліміти використання" (новий дизайн)
+                let usageItem = Array.from(document.querySelectorAll('[data-test-id="desktop-usage-metrics-button"], a[href$="/usage"], a[href*="/usage?"]'))
+                    .find(isVisible);
 
-                let usageItem = menuTargets.find(el => {
-                    const t = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).trim();
-                    return t.length < 100 && /ліміти\s+використання|usage\s+limits|лимиты\s+использования/i.test(t);
-                });
+                // Пріоритет 2: пошук за текстом у відкритому меню або елементах інтерфейсу
+                if (!usageItem) {
+                    const menuTargets = Array.from(document.querySelectorAll('[role="menu"] [role="menuitem"], [role="menu"] a, [role="menu"] button, a, button, [role="menuitem"], [role="listitem"], mat-list-item, div[tabindex]'))
+                        .filter(isVisible);
+
+                    usageItem = menuTargets.find(el => {
+                        const t = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).trim();
+                        return t.length < 100 && /ліміти\s+використання|usage\s+limits|лимиты\s+использования/i.test(t);
+                    });
+                }
 
                 if (!usageItem) {
-                    const popupItems = Array.from(document.querySelectorAll('.cdk-overlay-container [role="menuitem"], .cdk-overlay-container a, .cdk-overlay-container button, [role="menu"] [role="menuitem"]'))
+                    const popupItems = Array.from(document.querySelectorAll('[role="menu"] [role="menuitem"], [role="menu"] a, [role="menu"] button, .cdk-overlay-container [role="menuitem"], .cdk-overlay-container a, .cdk-overlay-container button'))
                         .filter(isVisible);
                     usageItem = popupItems.find(el => {
                         const t = (el.innerText || '').trim();
@@ -543,25 +550,61 @@ public sealed class UsageScraperService : IDisposable
                 }
             }
 
-            // Якщо меню ще закрите — натискаємо кнопку "Налаштування" (шестерня внизу ліворуч)
+            // Якщо меню ще закрите — натискаємо кнопку "Налаштування" (іконка шестерні внизу бічної панелі)
             if (allowClickSettings) {
-                const buttons = Array.from(document.querySelectorAll('button, [role="button"], a')).filter(isVisible);
-                const settingsBtn = buttons.find(el => {
-                    const label = [
-                        el.getAttribute('aria-label') || '',
-                        el.getAttribute('mattooltip') || '',
-                        el.getAttribute('data-test-id') || '',
-                        el.innerText || ''
-                    ].join(' ');
-                    if (/налаштування|settings|настройки/i.test(label)) return true;
-                    const icon = el.querySelector('mat-icon, .google-symbols, .material-icons');
-                    if (icon && /^\s*settings(_spark)?\s*$/i.test(icon.innerText || '')) return true;
-                    return false;
-                });
+                const openMenu = Array.from(document.querySelectorAll('[role="menu"], .mat-mdc-menu-panel')).find(isVisible);
+                if (!openMenu) {
+                    const isGearIconName = (val) => /^\s*settings(_spark)?\s*$/i.test(val || '');
+                    const hasGearIcon = (el) => {
+                        if (isGearIconName(el.innerText)) return true;
+                        const icons = el.querySelectorAll('mat-icon, gem-icon, span, .google-symbols, .material-icons, .lumi-symbols');
+                        for (const ic of icons) {
+                            if (isGearIconName(ic.getAttribute('fonticon')) ||
+                                isGearIconName(ic.getAttribute('data-mat-icon-name')) ||
+                                isGearIconName(ic.getAttribute('fonticonname')) ||
+                                (ic.children.length === 0 && isGearIconName(ic.innerText))) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
 
-                if (settingsBtn) {
-                    settingsBtn.click();
-                    return JSON.stringify({ state: 'navigating', action: 'clicked_settings', url: location.href });
+                    // Беремо лише <button> / [role="button"] поза відкритим меню, щоб не натискати на <a>-чати зі словом "Налаштування"
+                    const buttons = Array.from(document.querySelectorAll('button, [role="button"]'))
+                        .filter(el => isVisible(el) && !el.closest('[role="menu"], .cdk-overlay-container'));
+
+                    // Пріоритет 1: точний data-test-id (новий дизайн) або кнопка шестерні у футері бічної панелі
+                    let settingsBtn = buttons.find(el => el.getAttribute('data-test-id') === 'settings-and-help-button');
+
+                    if (!settingsBtn) {
+                        settingsBtn = buttons.find(el =>
+                            (el.closest('.mavatar-settings-button, sidenav-mavatar-footer') && hasGearIcon(el)) ||
+                            ((el.getAttribute('aria-haspopup') === 'menu' || el.classList.contains('mat-mdc-menu-trigger')) && hasGearIcon(el))
+                        );
+                    }
+
+                    // Пріоритет 2: будь-яка видима кнопка з іконкою settings / settings_spark (але НЕ settings_alt "Налаштувати")
+                    if (!settingsBtn) {
+                        settingsBtn = buttons.find(hasGearIcon);
+                    }
+
+                    // Пріоритет 3: резервний пошук за підписом/aria-label на кнопці
+                    if (!settingsBtn) {
+                        settingsBtn = buttons.find(el => {
+                            const label = [
+                                el.getAttribute('aria-label') || '',
+                                el.getAttribute('mattooltip') || '',
+                                el.getAttribute('data-test-id') || '',
+                                el.innerText || ''
+                            ].join(' ');
+                            return /налаштування|settings|настройки/i.test(label);
+                        });
+                    }
+
+                    if (settingsBtn) {
+                        settingsBtn.click();
+                        return JSON.stringify({ state: 'navigating', action: 'clicked_settings', url: location.href });
+                    }
                 }
             }
 
